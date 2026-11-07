@@ -1,8 +1,8 @@
 use binder::BinderFeatures;
 use mifaced::IFace::BnFace;
 use mifaced::IMiSecCam::BnMiSecCam;
-use mifaced::face::Face;
 use mifaced::seccam::MiSecCam;
+use mifaced::service::Face;
 use mifaced::{loge, logi, logw};
 
 const FACE_SERVICE: &str = "android.hardware.biometrics.face.IFace/default";

@@ -50,7 +50,7 @@ on a system whose firmware exposes the matching TA command ABI.
 │ /odm/bin/hw/mifaced (this project)                                  │
 │                                                                     │
 │  main.rs ── registers Binder services, joins thread pool            │
-│  face.rs ── IFace / ISession state machine, callbacks, workers      │
+│  service.rs ─ IFace / ISession state machine, callbacks, workers    │
 │  unlock.rs ─ typed TA command layer, HAT serialization              │
 │  ta.rs ───── QSEECom FFI, shared buffers, secure/ION descriptors    │
 │  camera.rs ─ Camera2 NDK FFI, image reader, preview surface         │
@@ -110,21 +110,137 @@ Global resources are serialized:
 
 ## Repository layout
 
+Every tracked path is listed below. The local `.cargo/config.toml` is ignored
+and is created from `.cargo/config.toml.example`.
+
+```text
+.
+├── .cargo
+│   └── config.toml.example
+├── aidl
+│   └── vendor
+│       └── xiaomi
+│           └── hardware
+│               └── seccam
+│                   ├── IMiSecCam.aidl
+│                   └── IMiSecCamCallback.aidl
+├── src
+│   ├── bin
+│   │   ├── ext_cmd.rs
+│   │   └── test_client.rs
+│   ├── gen
+│   │   ├── android
+│   │   │   └── hardware
+│   │   │       ├── biometrics
+│   │   │       │   ├── common
+│   │   │       │   │   ├── AuthenticateReason.rs
+│   │   │       │   │   ├── CommonProps.rs
+│   │   │       │   │   ├── ComponentInfo.rs
+│   │   │       │   │   ├── DisplayState.rs
+│   │   │       │   │   ├── ICancellationSignal.rs
+│   │   │       │   │   ├── OperationContext.rs
+│   │   │       │   │   ├── OperationReason.rs
+│   │   │       │   │   ├── SensorStrength.rs
+│   │   │       │   │   └── WakeReason.rs
+│   │   │       │   └── face
+│   │   │       │       ├── AcquiredInfo.rs
+│   │   │       │       ├── AuthenticationFrame.rs
+│   │   │       │       ├── BaseFrame.rs
+│   │   │       │       ├── Cell.rs
+│   │   │       │       ├── EnrollmentFrame.rs
+│   │   │       │       ├── EnrollmentStage.rs
+│   │   │       │       ├── EnrollmentStageConfig.rs
+│   │   │       │       ├── EnrollmentType.rs
+│   │   │       │       ├── Error.rs
+│   │   │       │       ├── FaceSensorType.rs
+│   │   │       │       ├── Feature.rs
+│   │   │       │       ├── IFace.rs
+│   │   │       │       ├── ISession.rs
+│   │   │       │       ├── ISessionCallback.rs
+│   │   │       │       └── SensorProps.rs
+│   │   │       ├── common
+│   │   │       │   ├── Ashmem.rs
+│   │   │       │   ├── MappableFile.rs
+│   │   │       │   └── NativeHandle.rs
+│   │   │       └── keymaster
+│   │   │           ├── HardwareAuthToken.rs
+│   │   │           ├── HardwareAuthenticatorType.rs
+│   │   │           ├── SecurityLevel.rs
+│   │   │           ├── Timestamp.rs
+│   │   │           └── VerificationToken.rs
+│   │   └── vendor
+│   │       └── xiaomi
+│   │           └── hardware
+│   │               └── seccam
+│   │                   ├── IMiSecCam.rs
+│   │                   └── IMiSecCamCallback.rs
+│   ├── camera.rs
+│   ├── lib.rs
+│   ├── log.rs
+│   ├── main.rs
+│   ├── seccam.rs
+│   ├── service.rs
+│   ├── ta.rs
+│   └── unlock.rs
+├── vendor
+│   └── binder_ndk_sys
+│       ├── src
+│       │   ├── include_cpp
+│       │   │   └── android
+│       │   │       ├── binder_auto_utils.h
+│       │   │       ├── binder_enums.h
+│       │   │       ├── binder_interface_utils.h
+│       │   │       ├── binder_internal_logging.h
+│       │   │       ├── binder_parcel_utils.h
+│       │   │       ├── binder_parcelable_utils.h
+│       │   │       └── binder_to_string.h
+│       │   ├── include_ndk
+│       │   │   └── android
+│       │   │       ├── binder_ibinder.h
+│       │   │       ├── binder_ibinder_jni.h
+│       │   │       ├── binder_parcel.h
+│       │   │       ├── binder_parcel_jni.h
+│       │   │       └── binder_status.h
+│       │   ├── include_platform
+│       │   │   └── android
+│       │   │       ├── binder_ibinder_platform.h
+│       │   │       ├── binder_libbinder.h
+│       │   │       ├── binder_manager.h
+│       │   │       ├── binder_parcel_platform.h
+│       │   │       ├── binder_process.h
+│       │   │       ├── binder_shell.h
+│       │   │       └── binder_stability.h
+│       │   ├── BinderBindings.hpp
+│       │   ├── lib.rs
+│       │   └── symbols.txt
+│       ├── Cargo.toml
+│       ├── Cargo.toml.orig
+│       └── build.rs
+├── .gitignore
+├── Cargo.lock
+├── Cargo.toml
+└── README.md
+```
+
+Path responsibilities:
+
 | Path | Purpose |
 | --- | --- |
+| `aidl/vendor/xiaomi/hardware/seccam/IMiSecCam.aidl` | Xiaomi secure-camera Binder interface |
+| `aidl/vendor/xiaomi/hardware/seccam/IMiSecCamCallback.aidl` | Secure-camera frame callback |
 | `src/main.rs` | Process entry point, Binder service registration |
-| `src/lib.rs` | Hand-written module graph and AIDL module re-exports |
-| `src/face.rs` | `IFace` and `ISession` implementations, enrollment/auth flows |
+| `src/lib.rs` | Module graph and AIDL-generated module re-exports |
+| `src/service.rs` | `IFace` / `ISession`, session state, workers, callbacks, lockout |
 | `src/camera.rs` | Camera2 NDK FFI, image reader, preview `NativeHandle` bridge |
 | `src/ta.rs` | QSEECom FFI, TA loading, shared-memory/ION transport |
 | `src/unlock.rs` | Typed `seccammi` command wrapper, status codes, HAT layout |
 | `src/seccam.rs` | `IMiSecCam` compatibility service |
 | `src/log.rs` | `logd!`/`logi!`/`logw!`/`loge!` macros over `__android_log_print` |
-| `src/android/...` | Checked-in AIDL-generated biometric/keymaster/common types |
-| `src/vendor/xiaomi/hardware/seccam/...` | Checked-in AIDL-generated seccam types |
-| `src/bin/ta_probe.rs` | Standalone TA initialization/challenge probe |
-| `src/bin/cam_probe.rs` | Standalone secure-camera open probe |
-| `vendor/binder_ndk_sys/` | Patched Binder NDK bindings and 32/64-bit stub build |
+| `src/bin/ext_cmd.rs` | TA initialization, challenge, feature, and identity probe |
+| `src/bin/test_client.rs` | AIDL `IFace`/`ISession` smoke client |
+| `src/gen/android/` | Checked-in AIDL-generated biometric/keymaster/common types |
+| `src/gen/vendor/xiaomi/hardware/seccam/` | Checked-in AIDL-generated seccam types |
+| `vendor/binder_ndk_sys/` | Patched Binder NDK bindings and target stub build |
 | `Cargo.toml` | Crate manifest and local `binder_ndk_sys` patch |
 | `Cargo.lock` | Reproducible dependency versions |
 
@@ -455,7 +571,7 @@ REQUIRE_DIVERSE_POSES`, and `2 = DEBUG`. `enroll_start` success is reported as
 `0x778899`; `enroll_end` failure is reported as `0x876543`, otherwise the value
 at response `+8` is the enrollment ID.
 
-`authenticate_start` status mapping used by `src/face.rs`:
+`authenticate_start` status mapping used by `src/service.rs`:
 
 | TA status | HAL constant | Framework callback |
 | --- | --- | --- |
@@ -497,10 +613,13 @@ length other than 32 bytes is rejected.
 
 ## Binder and AIDL binding
 
-The AIDL types in `src/android` and `src/vendor` are generated Rust binder
-bindings, checked in because the repository does not run an AIDL generator at
-build time. `src/lib.rs` mounts each file with `#[path = ...]` and re-exports
-the mangled names through `pub mod mangled`.
+The Xiaomi interface sources are kept in
+`aidl/vendor/xiaomi/hardware/seccam/`. The Rust AIDL bindings in
+`src/gen/android` and `src/gen/vendor` are generated binder code, checked in
+because the repository does not run an AIDL generator at build time. Android
+framework AIDL types come from the platform interface definitions; only their
+generated bindings are vendored here. `src/lib.rs` mounts each file with
+`#[path = ...]` and re-exports the mangled names through `pub mod mangled`.
 
 | Interface | Version | Hash |
 | --- | --- | --- |
@@ -583,11 +702,11 @@ Outputs:
 
 ```text
 target/aarch64-linux-android/release/mifaced
-target/aarch64-linux-android/release/ta_probe
-target/aarch64-linux-android/release/cam_probe
+target/aarch64-linux-android/release/ext_cmd
+target/aarch64-linux-android/release/test_client
 ```
 
-`mifaced` is the HAL service. The two probe binaries are optional diagnostic
+`mifaced` is the HAL service. The two auxiliary binaries are optional diagnostic
 tools and are not required at runtime.
 
 ## Deployment
@@ -628,19 +747,21 @@ Logcat tag: `mifaced`.
 adb logcat -s mifaced
 ```
 
-`ta_probe` initializes the TA, sets active user 8/0, generates and revokes a
+`ext_cmd` initializes the TA, sets active user 8/0, generates and revokes a
 challenge, and prints features, enrollment count, and authenticator ID:
 
 ```sh
-adb push target/aarch64-linux-android/release/ta_probe /data/local/tmp/
-adb shell su -c /data/local/tmp/ta_probe
+adb push target/aarch64-linux-android/release/ext_cmd /data/local/tmp/
+adb shell su -c /data/local/tmp/ext_cmd
 ```
 
-`cam_probe` opens the secure camera for a short period:
+`test_client` connects to `IFace/default`, reads sensor properties, creates a
+session, requests enrollment enumeration, and closes the session. It logs all
+`ISessionCallback` events:
 
 ```sh
-adb push target/aarch64-linux-android/release/cam_probe /data/local/tmp/
-adb shell su -c /data/local/tmp/cam_probe
+adb push target/aarch64-linux-android/release/test_client /data/local/tmp/
+adb shell su -c /data/local/tmp/test_client
 ```
 
 If `/data/local/tmp/camtest` exists, `mifaced` opens a secure camera once during
