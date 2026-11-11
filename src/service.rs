@@ -185,6 +185,12 @@ fn notify_error(callback: &Strong<dyn Cb>, error: Error, vendor_code: i32) {
     }
 }
 
+fn notify_enroll_progress(callback: &Strong<dyn Cb>, enrollment_id: i32, remaining: i32) {
+    if let Err(e) = callback.r#onEnrollmentProgress(enrollment_id, remaining) {
+        logw!("onEnrollmentProgress({remaining}) callback failed: {e:?}");
+    }
+}
+
 fn base_frame(info: u32) -> BaseFrame {
     BaseFrame {
         acquiredInfo: AcquiredInfo::VENDOR,
@@ -196,11 +202,32 @@ fn base_frame(info: u32) -> BaseFrame {
     }
 }
 
+// Settings/ColorOS understands the help codes below directly as `acquiredInfo`.
+// The stock Xiaomi TA reports its own vendor info codes, which the OPlus
+// framework maps to helpCode = vendorCode + 1000 and then ignores, so map them
+// onto codes the ColorOS enrollment UI has strings for. Unknown codes fall back
+// to the generic "keep your face in the frame" tip.
+const OPLUS_ENROLL_TIP: i8 = 11;
+
+fn oplus_help_code(info: u32) -> i8 {
+    match info as i32 {
+        1..=9 | 11 | 12 | 14 | 21 | 101 | 104 | 112..=115 | 119 => info as i8,
+        _ => OPLUS_ENROLL_TIP,
+    }
+}
+
 fn enrollment_frame(info: u32) -> EnrollmentFrame {
     EnrollmentFrame {
         cell: None,
         stage: EnrollmentStage::FIRST_FRAME_RECEIVED,
-        data: base_frame(info),
+        data: BaseFrame {
+            acquiredInfo: AcquiredInfo(oplus_help_code(info)),
+            vendorCode: info as i32,
+            pan: 0.0,
+            tilt: 0.0,
+            distance: 0.0,
+            isCancellable: true,
+        },
     }
 }
 
@@ -228,6 +255,9 @@ fn run_enroll(
     };
     let deadline = Instant::now() + ENROLL_TIMEOUT;
     let mut timed_out = false;
+    let mut first_frame_at: Option<Instant> = None;
+    let mut progress_remaining = 5i32;
+    let mut last_raw: Option<u32> = None;
     while !cancel.load(Ordering::SeqCst) && camera::camera_error() == 0 {
         if !camera::wait_frame(deadline) {
             timed_out = true;
@@ -243,6 +273,27 @@ fn run_enroll(
         camera.delete_image(image);
         if let Some((status, info)) = result {
             if status == unlock::FRAME_PROCESSING {
+                let now = Instant::now();
+                if first_frame_at.is_none() {
+                    first_frame_at = Some(now);
+                    notify_enroll_progress(&callback, 0, 5);
+                    progress_remaining = 4;
+                    notify_enroll_progress(&callback, 0, progress_remaining);
+                } else if progress_remaining > 1 {
+                    let elapsed = now.duration_since(first_frame_at.unwrap());
+                    let due = Duration::from_millis(700 * (5 - progress_remaining) as u64);
+                    if elapsed >= due {
+                        progress_remaining -= 1;
+                        notify_enroll_progress(&callback, 0, progress_remaining);
+                    }
+                }
+                if last_raw != Some(info) {
+                    logi!(
+                        "enroll info={info} -> help={}",
+                        oplus_help_code(info)
+                    );
+                    last_raw = Some(info);
+                }
                 let frame = enrollment_frame(info);
                 if let Err(e) = callback.r#onEnrollmentFrame(&frame) {
                     logw!("onEnrollmentFrame callback failed: {e:?}");
@@ -259,9 +310,7 @@ fn run_enroll(
         && !cancel.load(Ordering::SeqCst)
         && enrollment_id != unlock::AUTHENTICATE_END_FAIL as i32;
     if success {
-        if let Err(e) = callback.r#onEnrollmentProgress(enrollment_id, 0) {
-            logw!("onEnrollmentProgress callback failed: {e:?}");
-        }
+        notify_enroll_progress(&callback, enrollment_id, 0);
         let hold_deadline = Instant::now() + Duration::from_millis(3800);
         while Instant::now() < hold_deadline && camera::camera_error() == 0 {
             if !camera::wait_frame(hold_deadline) {

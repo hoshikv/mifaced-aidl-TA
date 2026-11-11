@@ -11,14 +11,14 @@ pub const INFO: i32 = 4;
 pub const DEBUG: i32 = 3;
 
 pub fn log(prio: i32, msg: &str) {
-    let tag = c"mifaced";
-    let fmt = c"%s";
+    let tag = c"oplus-miface";
+    let fmt = c"hoshikv | %s";
     match CString::new(msg) {
         Ok(msg) => unsafe {
             __android_log_print(prio, tag.as_ptr(), fmt.as_ptr(), msg.as_ptr());
         },
         Err(_) => unsafe {
-            __android_log_print(prio, tag.as_ptr(), c"mifaced: message contained NUL".as_ptr());
+            __android_log_print(prio, tag.as_ptr(), c"hoshikv | message contained NUL".as_ptr());
         },
     }
 }
