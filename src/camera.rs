@@ -5,9 +5,10 @@ use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const CAMERA_OK: i32 = 0;
 const CAMERA_DISCONNECTED: i32 = -0x271a;
@@ -188,6 +189,11 @@ static CAMERA_ERROR: AtomicI32 = AtomicI32::new(0);
 static CAMERA_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FRAME_GENERATION: Mutex<u64> = Mutex::new(0);
 static FRAME_READY: Condvar = Condvar::new();
+// Enrollment failures leave the preview surface alive in ColorOS. Closing the
+// camera device at that point makes the surface lose its producer and show a
+// green frame, so park the paused camera and reuse it for the next attempt.
+static SPARE_CAMERA: Mutex<Option<(u64, Camera)>> = Mutex::new(None);
+static SPARE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
     let ptr = unsafe { libc::dlsym(lib, name.as_ptr()) };
@@ -345,6 +351,7 @@ pub fn wait_frame(deadline: Instant) -> bool {
 pub struct PreviewSurface {
     words: Vec<i32>,
     fds: Vec<c_int>,
+    ints: Vec<i32>,
 }
 
 impl PreviewSurface {
@@ -375,7 +382,11 @@ impl PreviewSurface {
             handle.r#ints.len(),
             &handle.r#ints[..handle.r#ints.len().min(8)]
         );
-        Some(Self { words, fds })
+        Some(Self {
+            words,
+            fds,
+            ints: handle.r#ints.clone(),
+        })
     }
 
     fn as_ptr(&self) -> *mut c_void {
@@ -408,44 +419,154 @@ pub struct Camera {
     closed: bool,
 }
 
+unsafe impl Send for Camera {}
+
 impl Camera {
     pub fn open(secure: bool) -> Result<Self, i32> {
         Self::open_with_preview(secure, None)
     }
 
+    fn take_spare(secure: bool, preview: Option<&PreviewSurface>) -> Option<Self> {
+        let mut slot = SPARE_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, mut camera) = slot.take()?;
+        drop(slot);
+        if camera.secure != secure {
+            drop(camera);
+            return None;
+        }
+        let matches = match (preview, camera.preview.as_ref()) {
+            (None, None) => true,
+            (Some(new), Some(old)) => old.ints == new.ints,
+            _ => false,
+        };
+        if !matches || !camera.resume_repeating() {
+            drop(camera);
+            return None;
+        }
+        Some(camera)
+    }
+
+    fn resume_repeating(&mut self) -> bool {
+        if self.session.is_null() || self.request.is_null() {
+            return false;
+        }
+        while let Some(image) = self.acquire_latest() {
+            self.delete_image(image);
+        }
+        let mut request = self.request;
+        unsafe {
+            (self.api.set_repeating)(
+                self.session,
+                ptr::null(),
+                1,
+                &mut request,
+                ptr::null_mut(),
+            ) == CAMERA_OK
+        }
+    }
+
+    pub fn park(mut self) {
+        // Keep repeating so the protected preview surface retains a live
+        // producer. Stopping the stream here is what turns it green.
+        self.drain_pending();
+        let generation = SPARE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut slot = SPARE_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, old)) = slot.replace((generation, self)) {
+                drop(old);
+            }
+        }
+        logi!("camera parked");
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(30));
+            let mut slot = SPARE_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|(candidate, _)| *candidate == generation)
+            {
+                *slot = None;
+            }
+        });
+    }
+
+    fn drain_pending(&mut self) {
+        while let Some(image) = self.acquire_latest() {
+            self.delete_image(image);
+        }
+    }
+
     pub fn open_with_preview(
         secure: bool,
-        preview: Option<PreviewSurface>,
+        mut preview: Option<PreviewSurface>,
     ) -> Result<Self, i32> {
         let Some(api) = api() else {
             logw!("camera api load failed");
             return Err(1);
         };
-        if CAMERA_BUSY.swap(true, Ordering::SeqCst) {
-            logw!("camera is busy");
-            return Err(1);
+        if let Some(mut camera) = Self::take_spare(secure, preview.as_ref()) {
+            if let Some(new_preview) = preview.take() {
+                camera.preview = Some(new_preview);
+            }
+            CAMERA_ERROR.store(0, Ordering::SeqCst);
+            wake();
+            logi!(
+                "camera reused secure={} preview={}",
+                camera.secure,
+                camera.preview.is_some()
+            );
+            return Ok(camera);
         }
-        CAMERA_ERROR.store(0, Ordering::SeqCst);
-        wake();
-        let mut camera = Self {
-            api,
-            manager: ptr::null_mut(),
-            device: ptr::null_mut(),
-            session: ptr::null_mut(),
-            request: ptr::null_mut(),
-            reader: ptr::null_mut(),
-            container: ptr::null_mut(),
-            output: ptr::null_mut(),
-            target: ptr::null_mut(),
-            preview,
-            preview_output: ptr::null_mut(),
-            preview_target: ptr::null_mut(),
-            secure,
-            closed: false,
-        };
-        match unsafe { camera.build() } {
-            Ok(()) => Ok(camera),
-            Err(code) => Err(code),
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        loop {
+            while CAMERA_BUSY.swap(true, Ordering::SeqCst) {
+                if let Some(mut camera) = Self::take_spare(secure, preview.as_ref()) {
+                    if let Some(new_preview) = preview.take() {
+                        camera.preview = Some(new_preview);
+                    }
+                    CAMERA_ERROR.store(0, Ordering::SeqCst);
+                    wake();
+                    logi!(
+                        "camera reused secure={} preview={}",
+                        camera.secure,
+                        camera.preview.is_some()
+                    );
+                    return Ok(camera);
+                }
+                if Instant::now() >= deadline {
+                    logw!("camera is busy");
+                    return Err(1);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            CAMERA_ERROR.store(0, Ordering::SeqCst);
+            wake();
+            let mut camera = Self {
+                api,
+                manager: ptr::null_mut(),
+                device: ptr::null_mut(),
+                session: ptr::null_mut(),
+                request: ptr::null_mut(),
+                reader: ptr::null_mut(),
+                container: ptr::null_mut(),
+                output: ptr::null_mut(),
+                target: ptr::null_mut(),
+                preview: preview.take(),
+                preview_output: ptr::null_mut(),
+                preview_target: ptr::null_mut(),
+                secure,
+                closed: false,
+            };
+            match unsafe { camera.build() } {
+                Ok(()) => return Ok(camera),
+                Err(code) => {
+                    preview = camera.preview.take();
+                    drop(camera);
+                    if Instant::now() >= deadline {
+                        return Err(code);
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
         }
     }
 

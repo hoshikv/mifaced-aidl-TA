@@ -320,18 +320,26 @@ fn run_enroll(
                 camera.delete_image(image);
             }
         }
+        drop(camera);
+        restore_shared(&state);
+        return;
     }
-    drop(camera);
     if camera_error != 0 {
         notify_error(&callback, Error::HW_UNAVAILABLE, 0);
     } else if timed_out {
         notify_error(&callback, Error::TIMEOUT, 0);
     } else if cancel.load(Ordering::SeqCst) {
         notify_error(&callback, Error::CANCELED, 0);
-    } else if !success {
+    } else {
         notify_error(&callback, Error::UNABLE_TO_PROCESS, 0);
     }
     restore_shared(&state);
+    if camera_error == 0 {
+        // Keep the preview alive on failure or cancel; retry reuses this camera.
+        camera.park();
+    } else {
+        drop(camera);
+    }
 }
 
 fn run_authenticate(
