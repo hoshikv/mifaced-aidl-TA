@@ -1,4 +1,4 @@
-# OplusMifaced-rs
+# mifaced-aidl-TA
 
 This project is based on [hoshikv/mifaced-rs](https://github.com/hoshikv/mifaced-rs).
 
